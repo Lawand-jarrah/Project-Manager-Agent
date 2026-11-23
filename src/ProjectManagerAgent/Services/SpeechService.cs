@@ -19,7 +19,7 @@ public class SpeechService
 
     public async Task<string> TranscribeAsync(Stream audioStream, string fileName, CancellationToken ct)
     {
-        var result = await _transcriber.TranscribeAudioAsync(audioStream, fileName, ct);
+        var result = await _transcriber.TranscribeAudioAsync(audioStream, fileName, cancellationToken: ct);
         return result.Value.Text.Trim();
     }
 

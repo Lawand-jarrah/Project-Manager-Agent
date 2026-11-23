@@ -3,20 +3,20 @@ using ProjectManagerAgent.Services;
 
 namespace ProjectManagerAgent.Agent;
 
-public record AgentOptions(int maxSteps = 10);
+public record AgentOptions(int MaxSteps = 10);
 
-public record TotalCallInfo(string name, string Arguments);
+public record ToolCallInfo(string Name, string Arguments);
 
-public record AgentResult(string Reply, IReadOnlyList<TotalCallInfo> ToolCalls);
+public record AgentResult(string Reply, IReadOnlyList<ToolCallInfo> ToolCalls);
 
 public class AgentService
 {
     private readonly IChatModel _model;
-    private readonly AgentTool _tools;
+    private readonly AgentTools _tools;
     private readonly AgentOptions _options;
     private readonly TimeProvider _time;
 
-    public AgentService(IChatModel model, AgentTool tools, AgentOptions options, TimeProvider time)
+    public AgentService(IChatModel model, AgentTools tools, AgentOptions options, TimeProvider time)
     {
         _model = model;
         _tools = tools;
@@ -26,7 +26,7 @@ public class AgentService
 
     public async Task<AgentResult> RunAsync(Session session, string userInput, CancellationToken ct = default)
     {
-        await session.Lock.awaitAsync(ct);
+        await session.Lock.WaitAsync(ct);
         var startCount = session.History.Count;
         var startTurn = session.Turn;
 
@@ -45,9 +45,9 @@ public class AgentService
             session.Turn++;
             session.History.Add(new UserChatMessage(userInput));
 
-            var calls = new List<TotalCallInfo>();
+            var calls = new List<ToolCallInfo>();
 
-            for (var step = 0; step < _options.maxSteps; step++)
+            for (var step = 0; step < _options.MaxSteps; step++)
             {
                 var assistant = await _model.NextAsync(session.History, ct);
                 session.History.Add(assistant);
@@ -60,7 +60,7 @@ public class AgentService
                 {
                     var arguments = call.FunctionArguments.ToString();
                     var result = _tools.Execute(session, call.FunctionName, arguments);
-                    calls.Add(new TotalCallInfo(call.FunctionName, arguments));
+                    calls.Add(new ToolCallInfo(call.FunctionName, arguments));
                     session.History.Add(new ToolChatMessage(call.Id, result));
                 }
             }
@@ -77,15 +77,15 @@ public class AgentService
         }
         finally
         {
-            session.Lock.release();
+            session.Lock.Release();
         }
     }
     
-    private static string ReplyText(AssistantChatMessage assistant)
+    private static string ReplyText(AssistantChatMessage message)
     {
         var text = string.Concat(
             message.Content
-                .Where(part => part.kind == ChatMessageContentKind.Text)
+                .Where(part => part.Kind == ChatMessageContentPartKind.Text)
                 .Select(part => part.Text)
         ).Trim();
         return text.Length > 0 ? text : "Okay.";
