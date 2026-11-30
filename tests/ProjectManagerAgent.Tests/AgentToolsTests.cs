@@ -240,4 +240,87 @@ public class AgentToolsTests
 
         Assert.Empty(_store.All());
     }
+
+    [Fact]
+    public void List_accepts_done_and_returns_ids()
+    {
+        var task = _store.Create("Report", null, null, null, null);
+        _store.Complete(task.Id, false);
+
+        var result = Run("list_tasks", """{"status":"done"}""");
+
+        Assert.Equal(task.Id, result.GetProperty("tasks")[0].GetProperty("id").GetInt32());
+    }
+
+    [Fact]
+    public void One_of_two_identical_tasks_can_be_deleted_by_id()
+    {
+        var first = _store.Create("Buy milk", null, null, null, null);
+        var second = _store.Create("Buy milk", null, null, null, null);
+        _session.Turn = 1;
+        var ambiguous = Run("delete_task", """{"name":"Buy milk"}""");
+        Assert.Equal(2, ambiguous.GetProperty("candidates").GetArrayLength());
+
+        var args = $$"""{"id":{{second.Id}}, "confirmed":true}""";
+        Assert.True(Run("delete_task", args).GetProperty("needsConfirmation").GetBoolean());
+        Assert.Equal(2, _store.All().Count);
+
+        _session.Turn = 2;
+        Run("delete_task", args);
+
+        Assert.Equal(first.Id, _store.All().Single().Id);
+    }
+
+    [Fact]
+    public void Delete_uses_the_project_to_pick_the_task()
+    {
+        _store.Create("Report", "Work", null, null, null);
+        _store.Create("Report", "Home", null, null, null);
+        _session.Turn = 1;
+        Run("delete_task", """{"name":"Report", "project":"home"}""");
+
+        _session.Turn = 2;
+        Run("delete_task", """{"name":"Report", "project":"home", "confirmed":true}""");
+
+        Assert.Equal("Work", _store.All().Single().Project);
+    }
+
+    [Fact]
+    public void Create_blocks_a_duplicate_even_with_allowDuplicate_in_the_same_turn()
+    {
+        _store.Create("Buy milk", null, null, null, null);
+        _session.Turn = 1;
+
+        var first = Run("create_task", """{"name":"buy MILK"}""");
+        var second = Run("create_task", """{"name":"Buy milk", "allowDuplicate":true}""");
+
+        Assert.True(first.GetProperty("needsConfirmation").GetBoolean());
+        Assert.True(second.GetProperty("needsConfirmation").GetBoolean());
+        Assert.Single(_store.All());
+    }
+
+    [Fact]
+    public void Create_allows_a_duplicate_after_the_user_confirms_in_a_later_turn()
+    {
+        _store.Create("Buy milk", null, null, null, null);
+        _session.Turn = 1;
+        Run("create_task", """{"name":"Buy milk"}""");
+
+        _session.Turn = 2;
+        Run("create_task", """{"name":"Buy milk", "allowDuplicate":true}""");
+
+        Assert.Equal(2, _store.All().Count);
+    }
+
+    [Fact]
+    public void Create_does_not_count_completed_tasks_or_other_projects_as_duplicates()
+    {
+        var done = _store.Create("Buy milk", null, null, null, null);
+        _store.Complete(done.Id, false);
+        _store.Create("Buy milk", "Work", null, null, null);
+
+        Run("create_task", """{"name":"Buy milk"}""");
+
+        Assert.Equal(3, _store.All().Count);
+    }
 }

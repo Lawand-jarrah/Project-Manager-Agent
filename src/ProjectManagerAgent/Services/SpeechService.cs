@@ -2,15 +2,15 @@ using OpenAI.Audio;
 
 namespace ProjectManagerAgent.Services;
 
-public record spechOptions(string Voice);
+public record SpeechOptions(string Voice);
 
 public class SpeechService
 {
     private readonly AudioClient _transcriber;
     private readonly AudioClient _speaker;
-    private readonly spechOptions _options;
+    private readonly SpeechOptions _options;
 
-    public SpeechService(AudioClient transcriber, AudioClient speaker, spechOptions options)
+    public SpeechService(AudioClient transcriber, AudioClient speaker, SpeechOptions options)
     {
         _transcriber = transcriber;
         _speaker = speaker;

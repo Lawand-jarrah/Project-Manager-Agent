@@ -36,7 +36,7 @@ public class AgentTools
                 "properties": {
                     "project": { "type": "string", "description": "The name of the project to list tasks for." },
                     "priority": { "type": "string", "enum": ["low", "medium", "high"] },
-                    "status": { "type": "string", "enum": ["open", "completed", "all"], "description": "Defaults to open." },
+                    "status": { "type": "string", "enum": ["open", "done", "all"], "description": "Defaults to open." },
                     "dueWithin": { "type": "string", "enum": ["today", "week", "overdue", "later"], "description": "The time frame within which tasks are due." }
                 },
             "additionalProperties": false
@@ -54,7 +54,8 @@ public class AgentTools
                     "project": { "type": "string", "description": "Default to inbox, or the parent's project." },
                     "priority": { "type": "string", "enum": ["low", "medium", "high"] },
                     "dueDate": { "type": "string", "description": "Format:YYYY-MM-DD." },
-                    "parent": { "type": "string", "description": "Name of an existing task to nest this one under." }
+                    "parent": { "type": "string", "description": "Name of an existing task to nest this one under." },
+                    "allowDuplicate": { "type": "boolean", "description": "True only after the user has confirmed in a later message that they want a second task with the same name." }
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -68,13 +69,13 @@ public class AgentTools
             {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "The current name of the task." },
+                    "name": { "type": "string", "description": "The current name of the task. Required if id is not given." },
+                    "id": { "type": "integer", "description": "The task's id from a tool result. Takes priority over name." },
                     "newName": { "type": "string", "description": "The new name for the task." },
-                    "project": { "type": "string", "description": "The project the task belongs to." },
+                    "project": { "type": "string", "description": "The new project to move the task to." },
                     "priority": { "type": "string", "enum": ["low", "medium", "high"] },
                     "dueDate": { "type": "string", "description": "Format:YYYY-MM-DD, or 'none' to remove the due date." }
                 },
-                "required": ["name"],
                 "additionalProperties": false
             }
             """)),
@@ -86,11 +87,11 @@ public class AgentTools
             {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Name of the task to complete." },
+                    "name": { "type": "string", "description": "Name of the task to complete. Required if id is not given." },
+                    "id": { "type": "integer", "description": "The task's id from a tool result. Takes priority over name." },
                     "completeSubtasks": { "type": "boolean", "description": "Whether to complete the task's open subtasks." },
                     "project": { "type": "string", "description": "The project the task belongs to." }
                 },
-                "required": ["name"],
                 "additionalProperties": false
             }
             """)),
@@ -102,11 +103,11 @@ public class AgentTools
             {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Name of the task to delete." },
+                    "name": { "type": "string", "description": "Name of the task to delete. Required if id is not given." },
+                    "id": { "type": "integer", "description": "The task's id from a tool result. Takes priority over name." },
                     "project": { "type": "string", "description": "The project the task belongs to." },
                     "confirmed": { "type": "boolean", "description": "True only after the user has confirmed the deletion explicitly." }
                 },
-                "required": ["name"],
                 "additionalProperties": false
             }
             """))
@@ -128,7 +129,7 @@ public class AgentTools
             return toolName switch
             {
                 "list_tasks" => ListTasks(args),
-                "create_task" => CreateTask(args),
+                "create_task" => CreateTask(session, args),
                 "update_task" => UpdateTask(args),
                 "complete_task" => CompleteTask(args),
                 "delete_task" => DeleteTask(session, args),
@@ -173,6 +174,7 @@ public class AgentTools
 
         var tasks = matches.Select(t => new
         {
+            t.Id,
             t.Name,
             t.Completed,
             t.Project,
@@ -199,7 +201,7 @@ public class AgentTools
         };
     }
 
-    private string CreateTask(JsonElement args)
+    private string CreateTask(Session session, JsonElement args)
     {
         var name = RequiredString(args, "name");
         var priority = OptionalPriority(args);
@@ -213,7 +215,36 @@ public class AgentTools
             if (lookup.Error != null) return lookup.Error;
             parentId = lookup.Task!.Id;
         }
-        var task = _store.Create(name, OptionalString(args, "project"), priority, dueDate, parentId);
+        var project = OptionalString(args, "project");
+        var targetProject = project
+            ?? (parentId != null ? _store.Get(parentId.Value)?.Project : null)
+            ?? TaskStore.DefaultProject;
+        var duplicates = _store.All().Where(t =>
+            !t.Completed &&
+            t.ParentId == parentId &&
+            t.Name.Equals(name, StringComparison.OrdinalIgnoreCase) &&
+            t.Project.Equals(targetProject, StringComparison.OrdinalIgnoreCase)).ToList();
+        var duplicateKey = $"{parentId}|{targetProject}|{name}".ToLowerInvariant();
+
+        if (duplicates.Count > 0)
+        {
+            var allowed = OptionalBool(args, "allowDuplicate") == true;
+            var askedEarlier = session.PendingDuplicates.TryGetValue(duplicateKey, out var askedInTurn)
+                && askedInTurn < session.Turn;
+            if (!allowed || !askedEarlier)
+            {
+                session.PendingDuplicates[duplicateKey] = session.Turn;
+                return Json(new
+                {
+                    needsConfirmation = true,
+                    message = $"Nothing was created. '{duplicates[0].Name}' is already on the list. Tell the user and ask whether to add another. If they agree in their next message, call create_task again with allowDuplicate true.",
+                    existing = duplicates.Select(Describe).ToList()
+                });
+            }
+        }
+        session.PendingDuplicates.Remove(duplicateKey);
+
+        var task = _store.Create(name, project, priority, dueDate, parentId);
         return Json(new
         {
             created = Describe(task),
@@ -223,7 +254,7 @@ public class AgentTools
 
     private string UpdateTask(JsonElement args)
     {
-        var lookup = Resolve(RequiredString(args, "name"));
+        var lookup = ResolveTarget(args);
         if (lookup.Error != null) return lookup.Error;
 
         var newName = OptionalString(args, "newName");
@@ -238,11 +269,11 @@ public class AgentTools
 
     private string CompleteTask(JsonElement args)
     {
-        var name = RequiredString(args, "name");
-        var lookup = Resolve(name, t => !t.Completed);
+        var project = OptionalString(args, "project");
+        var lookup = ResolveTarget(args, t => !t.Completed && InProject(t, project));
         if (lookup.Error != null)
         {
-            var anyMatch = Resolve(name);
+            var anyMatch = ResolveTarget(args, t => InProject(t, project));
             if (anyMatch.Task is { Completed: true })
             {
                 return Json(new { message = $"'{anyMatch.Task.Name}' is already done." });
@@ -267,7 +298,8 @@ public class AgentTools
 
     private string DeleteTask(Session session, JsonElement args)
     {
-        var lookup = Resolve(RequiredString(args, "name"));
+        var project = OptionalString(args, "project");
+        var lookup = ResolveTarget(args, t => InProject(t, project));
         if (lookup.Error != null) return lookup.Error;
         var task = lookup.Task!;
         var confirmed = OptionalBool(args, "confirmed") == true;
@@ -281,6 +313,7 @@ public class AgentTools
             return Json(new
             {
                 needsConfirmation = true,
+                id = task.Id,
                 message = $"Nothing was deleted. Ask the user to confirm deleting '{task.Name}'{extra}. If they agree in their next message, call delete_task again with confirmed true."
             });
         }
@@ -291,18 +324,43 @@ public class AgentTools
 
 
     private static string Error(string message) => Json(new { error = message });
-    private static string Json(object obj) => JsonSerializer.Serialize(obj);
+    private static string Json(object obj) => JsonSerializer.Serialize(obj, jsonOptions);
     private DateOnly Today() => DateOnly.FromDateTime(_time.GetLocalNow().DateTime);
     private record Lookup(TaskItem? Task, string? Error);
+    private static bool InProject(TaskItem task, string? project) =>
+        project == null || task.Project.Equals(project, StringComparison.OrdinalIgnoreCase);
+
+    // An id picks one exact task; otherwise the task is looked up by name.
+    private Lookup ResolveTarget(JsonElement args, Func<TaskItem, bool>? filter = null)
+    {
+        var id = OptionalInt(args, "id");
+        if (id == null) return Resolve(RequiredString(args, "name"), filter);
+
+        var task = _store.Get(id.Value);
+        if (task == null || (filter != null && !filter(task)))
+        {
+            return new Lookup(null, Error($"No matching task has id {id}."));
+        }
+        return new Lookup(task, null);
+    }
     private Lookup Resolve(string name, Func<TaskItem, bool>? filter = null)
     {
         var matches = _store.FindByName(name, filter);
         if (matches.Count == 1) return new Lookup(matches[0], null);
         if (matches.Count == 0) return new Lookup(null, Error($"No task matches '{name}'."));
-        var candidates = matches.Select(t => new { t.Name, t.Project }).ToList();
+        var candidates = matches.Select(t => new
+        {
+            t.Id,
+            t.Name,
+            t.Project,
+            t.Priority,
+            t.Completed,
+            DueDate = t.DueDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            t.ParentId
+        }).ToList();
         return new Lookup(null, Json(new
         {
-            error = $"More than one task matches '{name}'. Ask the user which one they mean.",
+            error = $"More than one task matches '{name}'. Ask the user which one they mean, then call again with its id.",
             candidates
         }));
     }
@@ -330,6 +388,18 @@ public class AgentTools
         }
         var text = value.GetString()!.Trim();
         return text.Length == 0 ? null : text;
+    }
+    private static int? OptionalInt(JsonElement args, string key)
+    {
+        if (!args.TryGetProperty(key, out var value) || value.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out var number))
+        {
+            throw new ArgumentException($"{key} must be a whole number");
+        }
+        return number;
     }
     private static bool? OptionalBool(JsonElement args, string key)
     {

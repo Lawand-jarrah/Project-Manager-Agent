@@ -16,6 +16,7 @@ public class Session
     public DateTime LastUsed { get; set; } = DateTime.UtcNow;
     public int Turn { get; set; }
     public Dictionary<int, int> PendingDeletes { get; } = new();
+    public Dictionary<string, int> PendingDuplicates { get; } = new();
 }
 
 public class SessionStore
