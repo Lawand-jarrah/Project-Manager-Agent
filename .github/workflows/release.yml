@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: src/ProjectManagerAgent/package-lock.json
+      - name: Build the front end (TypeScript)
+        working-directory: src/ProjectManagerAgent
+        run: |
+          npm ci
+          npm run build
+      - run: dotnet test --configuration Release
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        rid: [osx-arm64, win-x64, linux-x64]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: src/ProjectManagerAgent/package-lock.json
+
+      - name: Build the front end (TypeScript)
+        working-directory: src/ProjectManagerAgent
+        run: |
+          npm ci
+          npm run build
+
+      # Self-contained: the download includes .NET, so nothing needs to be installed to run it.
+      - name: Publish
+        run: >
+          dotnet publish src/ProjectManagerAgent
+          --configuration Release
+          --runtime ${{ matrix.rid }}
+          --self-contained
+          --output out/project-manager-agent-${{ matrix.rid }}
+
+      - name: Zip
+        run: |
+          cd out
+          zip -r ../project-manager-agent-${{ matrix.rid }}.zip project-manager-agent-${{ matrix.rid }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.rid }}
+          path: project-manager-agent-${{ matrix.rid }}.zip
+
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: gh release create "$TAG" dist/*.zip --repo "$REPO" --title "$TAG" --generate-notes
